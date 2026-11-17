@@ -16,7 +16,7 @@ use rkyv::{
 
 use crate::BufferWriter;
 #[cfg(feature = "rkyv-impl")]
-use crate::archive::{InvalidArchive, check_fields, unarchive};
+use crate::archive::{InvalidArchive, checked_scalar};
 #[cfg(feature = "alloc")]
 use crate::{
     fft::{EvaluationDomain, Polynomial},
@@ -28,8 +28,9 @@ use crate::{
 #[derive(Debug, Eq, PartialEq, Clone, Default)]
 #[cfg_attr(
     feature = "rkyv-impl",
-    derive(Archive, Deserialize, Serialize),
-    archive(bound(serialize = "__S: Serializer + ScratchSpace"))
+    derive(Archive, Serialize),
+    archive(bound(serialize = "__S: Serializer + ScratchSpace")),
+    archive_attr(derive(CheckBytes))
 )]
 pub(crate) struct ProofEvaluations {
     // Evaluation of the witness polynomial for the left wire at `z`
@@ -97,40 +98,32 @@ pub(crate) struct LinearizationChallenges {
 }
 
 #[cfg(feature = "rkyv-impl")]
-impl<C: ?Sized> CheckBytes<C> for ArchivedProofEvaluations {
-    type Error = InvalidArchive;
-
-    unsafe fn check_bytes<'a>(
-        value: *const Self,
-        context: &mut C,
-    ) -> Result<&'a Self, Self::Error> {
-        check_fields!(
-            value,
-            context,
-            a_eval,
-            b_eval,
-            c_eval,
-            d_eval,
-            a_w_eval,
-            b_w_eval,
-            d_w_eval,
-            q_arith_eval,
-            q_c_eval,
-            q_l_eval,
-            q_r_eval,
-            s_sigma_1_eval,
-            s_sigma_2_eval,
-            s_sigma_3_eval,
-            z_eval,
-        );
-        // Decoding the byte encoding reduces non-canonical limbs, so it
-        // changes the value.
-        let archived = unsafe { &*value };
-        let evaluations = unarchive::<ProofEvaluations>(archived);
-        match ProofEvaluations::from_bytes(&evaluations.to_bytes()) {
-            Ok(decoded) if decoded == evaluations => Ok(archived),
-            _ => Err(InvalidArchive),
-        }
+impl<D> Deserialize<ProofEvaluations, D> for ArchivedProofEvaluations
+where
+    D: rkyv::Fallible + ?Sized,
+    D::Error: From<InvalidArchive>,
+{
+    fn deserialize(
+        &self,
+        _deserializer: &mut D,
+    ) -> Result<ProofEvaluations, D::Error> {
+        Ok(ProofEvaluations {
+            a_eval: checked_scalar(&self.a_eval)?,
+            b_eval: checked_scalar(&self.b_eval)?,
+            c_eval: checked_scalar(&self.c_eval)?,
+            d_eval: checked_scalar(&self.d_eval)?,
+            a_w_eval: checked_scalar(&self.a_w_eval)?,
+            b_w_eval: checked_scalar(&self.b_w_eval)?,
+            d_w_eval: checked_scalar(&self.d_w_eval)?,
+            q_arith_eval: checked_scalar(&self.q_arith_eval)?,
+            q_c_eval: checked_scalar(&self.q_c_eval)?,
+            q_l_eval: checked_scalar(&self.q_l_eval)?,
+            q_r_eval: checked_scalar(&self.q_r_eval)?,
+            s_sigma_1_eval: checked_scalar(&self.s_sigma_1_eval)?,
+            s_sigma_2_eval: checked_scalar(&self.s_sigma_2_eval)?,
+            s_sigma_3_eval: checked_scalar(&self.s_sigma_3_eval)?,
+            z_eval: checked_scalar(&self.z_eval)?,
+        })
     }
 }
 
