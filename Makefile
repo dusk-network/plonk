@@ -21,6 +21,7 @@ clippy: ## Run clippy
 	@cargo clippy --all-features --features rkyv/size_32 --all-targets -- -D warnings
 	@cargo clippy --no-default-features -- -D warnings
 	@cargo clippy --no-default-features --features alloc -- -D warnings
+	@cargo clippy --no-default-features --features rkyv-impl,rkyv/size_32 -- -D warnings
 
 cq: ## Run code quality checks (formatting + clippy)
 	@$(MAKE) fmt CHECK=1
@@ -44,9 +45,12 @@ no-std: ## Verify no_std compatibility
 	@cargo build --release --no-default-features --features alloc --target thumbv6m-none-eabi
 	@cargo build --release --no-default-features --target thumbv6m-none-eabi
 	@cargo check --target thumbv6m-none-eabi --no-default-features --features alloc,rkyv-impl,rkyv/size_32
+	@cargo check --target thumbv6m-none-eabi --no-default-features --features rkyv-impl,rkyv/size_32
 
 doc: ## Generate documentation
 	@cargo rustdoc --lib -- --html-in-header katex-header.html -D warnings
+	@cargo rustdoc --lib --features rkyv-impl,rkyv/size_32 -- --html-in-header katex-header.html -D warnings
+	@cargo rustdoc --lib --no-default-features --features rkyv-impl,rkyv/size_32 -- --html-in-header katex-header.html -D warnings
 
 doc-internal: ## Generate documentation with private items
 	@cargo rustdoc --lib -- --document-private-items -D warnings

@@ -51,12 +51,17 @@ use rkyv::{
 /// capabilities of adquiring any kind of knowledge about the witness used to
 /// construct the Proof.
 ///
+/// With `rkyv-impl`, `rkyv::check_archived_root::<Proof>` checks the archive
+/// structure but no longer guarantees curve membership, subgroup membership,
+/// or canonical identity encoding. Use `dusk_plonk::archive::from_bytes` to
+/// check those invariants and decode a proof.
+///
 /// [`Composer`]: [`crate::prelude::Composer`]
 /// [`Verifier`]: [`crate::prelude::Verifier`]
 #[derive(Debug, Eq, PartialEq, Clone, Default)]
 #[cfg_attr(
     feature = "rkyv-impl",
-    derive(Archive, Deserialize, Serialize),
+    derive(Archive, Serialize),
     archive(bound(serialize = "__S: Serializer + ScratchSpace")),
     archive_attr(derive(CheckBytes))
 )]
@@ -100,6 +105,31 @@ pub struct Proof {
     /// Subset of all of the evaluations added to the proof.
     #[cfg_attr(feature = "rkyv-impl", omit_bounds)]
     pub(crate) evaluations: ProofEvaluations,
+}
+
+#[cfg(feature = "rkyv-impl")]
+impl crate::archive::CheckedDeserialize<Proof> for ArchivedProof {
+    fn deserialize_checked(
+        &self,
+    ) -> Result<Proof, crate::archive::InvalidArchive> {
+        let deserializer = &mut crate::archive::Deserializer;
+        Ok(Proof {
+            a_comm: self.a_comm.deserialize(deserializer)?,
+            b_comm: self.b_comm.deserialize(deserializer)?,
+            c_comm: self.c_comm.deserialize(deserializer)?,
+            d_comm: self.d_comm.deserialize(deserializer)?,
+            z_comm: self.z_comm.deserialize(deserializer)?,
+            t_low_comm: self.t_low_comm.deserialize(deserializer)?,
+            t_mid_comm: self.t_mid_comm.deserialize(deserializer)?,
+            t_high_comm: self.t_high_comm.deserialize(deserializer)?,
+            t_fourth_comm: self.t_fourth_comm.deserialize(deserializer)?,
+            w_z_chall_comm: self.w_z_chall_comm.deserialize(deserializer)?,
+            w_z_chall_w_comm: self
+                .w_z_chall_w_comm
+                .deserialize(deserializer)?,
+            evaluations: self.evaluations.deserialize(deserializer)?,
+        })
+    }
 }
 
 // The struct Proof has 11 commitments + 1 ProofEvaluations
@@ -1265,14 +1295,15 @@ mod proof_tests {
         #[cfg(feature = "rkyv-impl")]
         {
             let bytes = rkyv::to_bytes::<_, 256>(&proof).unwrap();
-            let decoded = rkyv::from_bytes::<Proof>(&bytes).unwrap();
+            let decoded = crate::archive::from_bytes::<Proof>(&bytes).unwrap();
             assert_eq!(decoded, proof);
             assert_eq!(
                 rkyv::to_bytes::<_, 256>(&decoded).unwrap().as_slice(),
                 bytes.as_slice()
             );
             assert!(
-                rkyv::from_bytes::<Proof>(&bytes[..bytes.len() - 1]).is_err()
+                crate::archive::from_bytes::<Proof>(&bytes[..bytes.len() - 1])
+                    .is_err()
             );
         }
     }
