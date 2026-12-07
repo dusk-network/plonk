@@ -4,30 +4,46 @@
 //
 // Copyright (c) DUSK NETWORK. All rights reserved.
 
-//! Semantic checks for archived values. bytecheck derives only structural
-//! checks, and archived points and scalars hold raw Montgomery limbs.
+//! Checked RKYV deserialization of PLONK values.
+//!
+//! For PLONK proofs, `rkyv::check_archived_root` alone no longer establishes
+//! all point and scalar invariants. Use [`from_bytes`] or call
+//! [`CheckedDeserialize::deserialize_checked`] on a structurally checked
+//! archived proof. Archive layouts and serialization are unchanged.
+//!
+//! `Proof` uses [`CheckedDeserialize`] because RKYV 0.7's generic vector and
+//! boxed-slice decoders leak partially initialized allocations on element
+//! errors. This module decodes those collections using owned Rust values.
+//! For a downstream archive containing PLONK values, implement
+//! [`CheckedDeserialize`] for the archived envelope and call it on its fields.
+//! This checks the invariants implemented by those decoders.
+//!
+//! With `alloc`, `PublicParameters` still uses its existing RKYV byte checks
+//! for semantic validation. Load it with `rkyv::from_bytes`, or require
+//! `rkyv::check_archived_root` to succeed before deserializing it.
 
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+use alloc::sync::Arc;
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 
 use bytecheck::CheckBytes;
-#[cfg(feature = "alloc")]
 use dusk_bls12_381::BlsScalar;
-#[cfg(feature = "alloc")]
-use rkyv::validation::ArchiveContext;
 use rkyv::{Archive, Archived, Deserialize, Infallible};
 
-use crate::commitment_scheme::Commitment;
 #[cfg(feature = "alloc")]
-use crate::fft::{EvaluationDomain, Evaluations, Polynomial};
-use crate::proof_system::widget::ArchivedVerifierKey;
+use crate::fft::EvaluationDomain;
 #[cfg(feature = "alloc")]
-use crate::proof_system::widget::alloc::ArchivedProverKey;
+use crate::proof_system::Proof;
+#[cfg(feature = "alloc")]
+use crate::proof_system::widget::alloc::{ArchivedProverKey, ProverKey};
 #[cfg(feature = "alloc")]
 use crate::proof_system::widget::prover_key_pairs;
+#[cfg(feature = "alloc")]
+use crate::proof_system::widget::{ArchivedVerifierKey, VerifierKey};
 
-/// An archived value that is well formed but not a valid value of its type.
-#[derive(Debug)]
+/// An archive that is structurally malformed or violates PLONK invariants.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct InvalidArchive;
 
 impl core::fmt::Display for InvalidArchive {
@@ -38,26 +54,80 @@ impl core::fmt::Display for InvalidArchive {
 
 impl core::error::Error for InvalidArchive {}
 
-/// Checks the fields of an archived struct, mapping any failure to
-/// [`InvalidArchive`]. The list must name every field: a field added later
-/// fails to compile until it is checked.
-macro_rules! check_fields {
-    ($value:ident, $context:ident, $($field:tt),+ $(,)?) => {
-        let _ = |archived: &Self| {
-            let Self { $($field: _),+ } = archived;
-        };
-        $(
-            unsafe {
-                bytecheck::CheckBytes::check_bytes(
-                    core::ptr::addr_of!((*$value).$field),
-                    $context,
-                )
-            }
-            .map_err(|_| $crate::archive::InvalidArchive)?;
-        )+
-    };
+#[derive(Debug, Default)]
+pub(crate) struct Deserializer;
+
+impl rkyv::Fallible for Deserializer {
+    type Error = InvalidArchive;
 }
-pub(crate) use check_fields;
+
+/// Converts a structurally checked archive into an owned value.
+///
+/// Implementations must validate the invariants of the values they construct.
+/// Decode fallible fields into owned values so that errors drop any partial
+/// result. RKYV 0.7's generic `Deserialize` for vectors and boxed slices does
+/// not drop partially decoded elements on error.
+pub trait CheckedDeserialize<T> {
+    /// Validate and decode this archived value.
+    fn deserialize_checked(&self) -> Result<T, InvalidArchive>;
+}
+
+/// Check archive structure, then decode with [`CheckedDeserialize`].
+///
+/// With `alloc`, this also supports vectors and boxed slices of checked
+/// values, as well as `Rc<Proof>` and `Arc<Proof>` (where supported). Each
+/// shared pointer is reconstructed independently.
+pub fn from_bytes<'a, T>(bytes: &'a [u8]) -> Result<T, InvalidArchive>
+where
+    T: Archive,
+    Archived<T>: 'a
+        + CheckBytes<rkyv::validation::validators::DefaultValidator<'a>>
+        + CheckedDeserialize<T>,
+{
+    rkyv::check_archived_root::<T>(bytes)
+        .map_err(|_| InvalidArchive)?
+        .deserialize_checked()
+}
+
+#[cfg(feature = "alloc")]
+impl<A, T> CheckedDeserialize<Vec<T>> for rkyv::vec::ArchivedVec<A>
+where
+    A: CheckedDeserialize<T>,
+{
+    fn deserialize_checked(&self) -> Result<Vec<T>, InvalidArchive> {
+        self.iter()
+            .map(CheckedDeserialize::deserialize_checked)
+            .collect()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<A, T> CheckedDeserialize<Box<[T]>> for rkyv::boxed::ArchivedBox<[A]>
+where
+    A: CheckedDeserialize<T>,
+{
+    fn deserialize_checked(&self) -> Result<Box<[T]>, InvalidArchive> {
+        self.get()
+            .iter()
+            .map(CheckedDeserialize::deserialize_checked)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Vec::into_boxed_slice)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl CheckedDeserialize<Rc<Proof>> for Archived<Rc<Proof>> {
+    fn deserialize_checked(&self) -> Result<Rc<Proof>, InvalidArchive> {
+        self.get().deserialize_checked().map(Rc::new)
+    }
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+impl CheckedDeserialize<Arc<Proof>> for Archived<Arc<Proof>> {
+    fn deserialize_checked(&self) -> Result<Arc<Proof>, InvalidArchive> {
+        self.get().deserialize_checked().map(Arc::new)
+    }
+}
 
 /// Copies a structurally checked archived value.
 pub(crate) fn unarchive<T>(archived: &Archived<T>) -> T
@@ -71,142 +141,121 @@ where
     }
 }
 
-/// Whether `scalar` holds canonical limbs, below the modulus.
-#[cfg(feature = "alloc")]
-pub(crate) fn scalar_is_canonical(scalar: &Archived<BlsScalar>) -> bool {
+/// Read a scalar only if its limbs are below the modulus.
+pub(crate) fn checked_scalar(
+    scalar: &Archived<BlsScalar>,
+) -> Result<BlsScalar, InvalidArchive> {
     let scalar: BlsScalar = unarchive(scalar);
     // Adding zero subtracts the modulus from limbs at or above it.
-    (scalar + BlsScalar::zero()).internal_repr() == scalar.internal_repr()
+    if (scalar + BlsScalar::zero()).internal_repr() != scalar.internal_repr() {
+        return Err(InvalidArchive);
+    }
+    Ok(scalar)
 }
 
 /// Whether all `scalars` are canonical.
 #[cfg(feature = "alloc")]
 pub(crate) fn scalars_are_canonical(scalars: &[Archived<BlsScalar>]) -> bool {
-    crate::util::all_parallel(scalars, scalar_is_canonical)
-}
-
-/// Whether two archived scalar slices hold the same values.
-#[cfg(feature = "alloc")]
-pub(crate) fn same_scalars(
-    a: &[Archived<BlsScalar>],
-    b: &[Archived<BlsScalar>],
-) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| unarchive::<BlsScalar>(a) == unarchive(b))
+    crate::util::all_parallel(scalars, |scalar| checked_scalar(scalar).is_ok())
 }
 
 // The byte encoding stores each shared selector once, so archived copies must
-// agree.
-impl<C: ?Sized> CheckBytes<C> for ArchivedVerifierKey {
-    type Error = InvalidArchive;
-
-    unsafe fn check_bytes<'a>(
-        value: *const Self,
-        context: &mut C,
-    ) -> Result<&'a Self, Self::Error> {
-        check_fields!(
-            value,
-            context,
-            n,
-            arithmetic,
-            logic,
-            range,
-            fixed_base,
-            variable_base,
-            permutation,
-        );
-        let key = unsafe { &*value };
-        let same = |a, b| unarchive::<Commitment>(a) == unarchive(b);
-        if same(&key.logic.q_c, &key.arithmetic.q_c)
-            && same(&key.fixed_base.q_l, &key.arithmetic.q_l)
-            && same(&key.fixed_base.q_r, &key.arithmetic.q_r)
+// agree as well.
+#[cfg(feature = "alloc")]
+impl CheckedDeserialize<VerifierKey> for ArchivedVerifierKey {
+    fn deserialize_checked(&self) -> Result<VerifierKey, InvalidArchive> {
+        let deserializer = &mut Deserializer;
+        let key = VerifierKey {
+            n: self.n.deserialize(deserializer)?,
+            arithmetic: self.arithmetic.deserialize(deserializer)?,
+            logic: self.logic.deserialize(deserializer)?,
+            range: self.range.deserialize(deserializer)?,
+            fixed_base: self.fixed_base.deserialize(deserializer)?,
+            variable_base: self.variable_base.deserialize(deserializer)?,
+            permutation: self.permutation.deserialize(deserializer)?,
+        };
+        if key.logic.q_c != key.arithmetic.q_c
+            || key.fixed_base.q_l != key.arithmetic.q_l
+            || key.fixed_base.q_r != key.arithmetic.q_r
         {
-            Ok(key)
-        } else {
-            Err(InvalidArchive)
+            return Err(InvalidArchive);
         }
+        Ok(key)
     }
 }
 
 #[cfg(feature = "alloc")]
-impl<C> CheckBytes<C> for ArchivedProverKey
-where
-    C: ArchiveContext + ?Sized,
-    C::Error: bytecheck::Error,
-{
-    type Error = InvalidArchive;
-
-    unsafe fn check_bytes<'a>(
-        value: *const Self,
-        context: &mut C,
-    ) -> Result<&'a Self, Self::Error> {
-        check_fields!(
-            value,
-            context,
+impl CheckedDeserialize<ProverKey> for ArchivedProverKey {
+    fn deserialize_checked(&self) -> Result<ProverKey, InvalidArchive> {
+        let (n, domain) = check_prover_key_shape(self)?;
+        let deserializer = &mut Deserializer;
+        let key = ProverKey {
             n,
-            arithmetic,
-            logic,
-            range,
-            fixed_base,
-            variable_base,
-            permutation,
-            v_h_coset_8n,
-        );
-        let key = unsafe { &*value };
-        if prover_key_is_valid(key) {
-            Ok(key)
-        } else {
-            Err(InvalidArchive)
+            arithmetic: self.arithmetic.deserialize(deserializer)?,
+            logic: self.logic.deserialize(deserializer)?,
+            range: self.range.deserialize(deserializer)?,
+            fixed_base: self.fixed_base.deserialize(deserializer)?,
+            variable_base: self.variable_base.deserialize(deserializer)?,
+            permutation: self.permutation.deserialize(deserializer)?,
+            v_h_coset_8n: self.v_h_coset_8n.deserialize(deserializer)?,
+        };
+        if !prover_key_is_valid(&key, &domain) {
+            return Err(InvalidArchive);
         }
+        Ok(key)
     }
 }
 
-/// Applies the key-level checks of `ProverKey::from_slice`. Each polynomial
-/// and evaluation set has already passed its own checks.
+/// Check sizes and domains before deserializing any of the key's vectors.
 #[cfg(feature = "alloc")]
-fn prover_key_is_valid(key: &ArchivedProverKey) -> bool {
+fn check_prover_key_shape(
+    key: &ArchivedProverKey,
+) -> Result<(usize, EvaluationDomain), InvalidArchive> {
     let n = unarchive::<usize>(&key.n);
-    let Some(domain) = n
+    let domain = n
         .checked_mul(8)
         .filter(|size| size.is_power_of_two())
         .and_then(|size| EvaluationDomain::new(size).ok())
-    else {
-        return false;
-    };
+        .ok_or(InvalidArchive)?;
 
-    type Pair = Archived<(Polynomial, Evaluations)>;
+    // The archive includes shared selector copies omitted from the byte format.
+    let pairs_fit = prover_key_pairs!(key, &)
+        .into_iter()
+        .chain([
+            &key.logic.q_c,
+            &key.fixed_base.q_l,
+            &key.fixed_base.q_r,
+            &key.fixed_base.q_c,
+        ])
+        .all(|(poly, evals)| {
+            poly.coeffs().len() <= n && evals.matches_domain(&domain)
+        });
+    if !pairs_fit
+        || !key.permutation.linear_evaluations.matches_domain(&domain)
+        || !key.v_h_coset_8n.matches_domain(&domain)
+    {
+        return Err(InvalidArchive);
+    }
+    Ok((n, domain))
+}
+
+/// Verify cached evaluations and shared selectors after decoding the key.
+#[cfg(feature = "alloc")]
+fn prover_key_is_valid(key: &ProverKey, domain: &EvaluationDomain) -> bool {
     let (arithmetic, fixed_base, permutation) =
         (&key.arithmetic, &key.fixed_base, &key.permutation);
-    // Each polynomial fits the circuit and its cached coset evaluations,
-    // which also fixes their domain.
-    let fits = |pair: &Pair| {
-        let coeffs: Vec<BlsScalar> =
-            pair.0.coeffs().iter().map(unarchive).collect();
-        coeffs.len() <= n
-            && domain.matches_coset_evaluations(
-                &coeffs,
-                pair.1.evals.iter().map(unarchive),
-            )
-    };
-    let same = |a: &Pair, b: &Pair| {
-        same_scalars(a.0.coeffs(), b.0.coeffs())
-            && same_scalars(&a.1.evals, &b.1.evals)
-    };
-
-    crate::util::all_parallel(&prover_key_pairs!(key, &), |pair| fits(pair))
-        // The byte encoding stores each shared selector once.
-        && same(&key.logic.q_c, &arithmetic.q_c)
-        && same(&fixed_base.q_l, &arithmetic.q_l)
-        && same(&fixed_base.q_r, &arithmetic.q_r)
-        && same(&fixed_base.q_c, &arithmetic.q_c)
+    crate::util::all_parallel(&prover_key_pairs!(key, &), |(poly, evals)| {
+        domain.matches_coset_evaluations(poly, evals.evals.iter().copied())
+    }) && key.logic.q_c == arithmetic.q_c
+        && fixed_base.q_l == arithmetic.q_l
+        && fixed_base.q_r == arithmetic.q_r
+        && fixed_base.q_c == arithmetic.q_c
         && domain.matches_linear_poly_over_coset(
-            permutation.linear_evaluations.evals.iter().map(unarchive),
+            permutation.linear_evaluations.evals.iter().copied(),
         )
         && domain.matches_vanishing_poly_over_coset(
-            n as u64,
-            key.v_h_coset_8n.evals.iter().map(unarchive),
+            key.n as u64,
+            key.v_h_coset_8n.evals.iter().copied(),
         )
 }
 
@@ -218,9 +267,22 @@ mod tests {
     use rkyv::AlignedVec;
 
     use super::*;
+    use crate::fft::{Evaluations, Polynomial};
     use crate::prelude::*;
     use crate::proof_system::proof::ArchivedProof;
     use crate::proof_system::{ProverKey, VerifierKey};
+
+    impl CheckedDeserialize<Polynomial> for Archived<Polynomial> {
+        fn deserialize_checked(&self) -> Result<Polynomial, InvalidArchive> {
+            self.deserialize(&mut Deserializer)
+        }
+    }
+
+    impl CheckedDeserialize<Evaluations> for Archived<Evaluations> {
+        fn deserialize_checked(&self) -> Result<Evaluations, InvalidArchive> {
+            self.deserialize(&mut Deserializer)
+        }
+    }
 
     #[derive(Default)]
     struct TestCircuit;
@@ -272,22 +334,32 @@ mod tests {
         rkyv::to_bytes::<_, 256>(value).unwrap()
     }
 
+    fn inspect_test_archive<T: Archive, R>(
+        bytes: &AlignedVec,
+        inspect: impl FnOnce(&Archived<T>) -> R,
+    ) -> R {
+        // The aligned fixtures are serialized as T. Mutations only change
+        // fixed-size integer fields and preserve valid layouts and pointers.
+        // Skipping byte checks lets tests reach the semantic decoder directly.
+        inspect(unsafe { rkyv::archived_root::<T>(bytes) })
+    }
+
     /// Returns the offset of the archived field `at` selects.
     fn offset<T: Archive>(
         bytes: &AlignedVec,
         at: impl FnOnce(&Archived<T>) -> *const u8,
     ) -> usize {
-        at(unsafe { rkyv::archived_root::<T>(bytes) }) as usize
+        inspect_test_archive::<T, _>(bytes, at) as usize
             - bytes.as_ptr() as usize
     }
 
     fn checks<T: Archive>(bytes: &[u8]) -> bool
     where
         Archived<T>: for<'a> CheckBytes<
-            rkyv::validation::validators::DefaultValidator<'a>,
-        >,
+                rkyv::validation::validators::DefaultValidator<'a>,
+            > + CheckedDeserialize<T>,
     {
-        rkyv::check_archived_root::<T>(bytes).is_ok()
+        from_bytes::<T>(bytes).is_ok()
     }
 
     fn compiled() -> (Prover, Proof) {
@@ -303,7 +375,7 @@ mod tests {
     fn archived_proofs_reject_invalid_elements() {
         let (_, proof) = compiled();
         let bytes = archive(&proof);
-        assert_eq!(rkyv::from_bytes::<Proof>(&bytes).unwrap(), proof);
+        assert_eq!(from_bytes::<Proof>(&bytes).unwrap(), proof);
 
         let a_comm = offset::<Proof>(&bytes, |p: &ArchivedProof| {
             core::ptr::addr_of!(p.a_comm).cast()
@@ -342,6 +414,9 @@ mod tests {
             let mut bytes = bytes.clone();
             bytes[a_comm..a_comm + G1Affine::RAW_SIZE].copy_from_slice(&raw);
             assert!(!checks::<Proof>(&bytes));
+            inspect_test_archive::<Proof, _>(&bytes, |proof| {
+                assert!(proof.deserialize_checked().is_err());
+            });
         }
 
         let a_eval = offset::<Proof>(&bytes, |p: &ArchivedProof| {
@@ -350,6 +425,108 @@ mod tests {
         let mut unreduced = bytes.clone();
         add_modulus(&mut unreduced[a_eval..a_eval + 32], &R);
         assert!(!checks::<Proof>(&unreduced));
+        inspect_test_archive::<Proof, _>(&unreduced, |proof| {
+            assert!(proof.deserialize_checked().is_err());
+        });
+    }
+
+    #[test]
+    fn nested_archives_preserve_semantic_validation() {
+        #[derive(Archive, rkyv::Serialize)]
+        #[archive_attr(derive(CheckBytes))]
+        struct WrappedProof {
+            proof: Proof,
+        }
+        impl CheckedDeserialize<WrappedProof> for ArchivedWrappedProof {
+            fn deserialize_checked(
+                &self,
+            ) -> Result<WrappedProof, InvalidArchive> {
+                Ok(WrappedProof {
+                    proof: self.proof.deserialize_checked()?,
+                })
+            }
+        }
+
+        let (_, proof) = compiled();
+        let mut bytes = archive(&WrappedProof {
+            proof: proof.clone(),
+        });
+        assert_eq!(from_bytes::<WrappedProof>(&bytes).unwrap().proof, proof);
+
+        let at = offset::<WrappedProof>(&bytes, |wrapped| {
+            core::ptr::addr_of!(wrapped.proof.a_comm).cast()
+        });
+        let mut off_curve = G1Affine::identity().to_raw_bytes();
+        off_curve[G1Affine::RAW_SIZE - 1] = 0;
+        bytes[at..at + G1Affine::RAW_SIZE].copy_from_slice(&off_curve);
+        // Dependency features may reject the point during byte checking.
+        assert!(from_bytes::<WrappedProof>(&bytes).is_err());
+    }
+
+    #[test]
+    fn proof_archives_decode_collections_and_shared_pointers() {
+        let (_, proof) = compiled();
+        let proofs = vec![proof.clone(), proof.clone()];
+        let mut bytes = archive(&proofs);
+        assert_eq!(from_bytes::<Vec<Proof>>(&bytes).unwrap(), proofs);
+        let last = offset::<Vec<Proof>>(&bytes, |proofs| {
+            core::ptr::addr_of!(proofs[1].a_comm).cast()
+        });
+        let mut off_curve = G1Affine::identity().to_raw_bytes();
+        off_curve[G1Affine::RAW_SIZE - 1] = 0;
+        bytes[last..last + G1Affine::RAW_SIZE].copy_from_slice(&off_curve);
+        assert!(!checks::<Vec<Proof>>(&bytes));
+
+        let proofs = proofs.into_boxed_slice();
+        assert_eq!(
+            from_bytes::<Box<[Proof]>>(&archive(&proofs)).unwrap(),
+            proofs
+        );
+        assert_eq!(
+            *from_bytes::<Rc<Proof>>(&archive(&Rc::new(proof.clone())))
+                .unwrap(),
+            proof
+        );
+        #[cfg(target_has_atomic = "ptr")]
+        assert_eq!(
+            *from_bytes::<Arc<Proof>>(&archive(&Arc::new(proof.clone())))
+                .unwrap(),
+            proof
+        );
+    }
+
+    #[test]
+    fn rejected_archive_collections_drop_partial_results() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Archive, rkyv::Serialize)]
+        #[archive_attr(derive(CheckBytes))]
+        struct Element(bool);
+
+        impl Drop for Element {
+            fn drop(&mut self) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl CheckedDeserialize<Element> for ArchivedElement {
+            fn deserialize_checked(&self) -> Result<Element, InvalidArchive> {
+                if self.0 {
+                    Ok(Element(true))
+                } else {
+                    Err(InvalidArchive)
+                }
+            }
+        }
+
+        let batch = vec![Element(true), Element(false)];
+        assert!(!checks::<Vec<Element>>(&archive(&batch)));
+        assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
+        let batch = batch.into_boxed_slice();
+        assert!(!checks::<Box<[Element]>>(&archive(&batch)));
+        assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -357,7 +534,7 @@ mod tests {
         let (prover, _) = compiled();
         let key = prover.verifier_key;
         let bytes = archive(&key);
-        assert_eq!(rkyv::from_bytes::<VerifierKey>(&bytes).unwrap(), key);
+        assert_eq!(from_bytes::<VerifierKey>(&bytes).unwrap(), key);
 
         let copies: [fn(&Archived<VerifierKey>) -> *const u8; 3] = [
             |k| core::ptr::addr_of!(k.logic.q_c).cast(),
@@ -369,6 +546,9 @@ mod tests {
             let at = offset::<VerifierKey>(&bytes, copy);
             bytes[at..at + G1Affine::RAW_SIZE]
                 .copy_from_slice(&key.arithmetic.q_m.0.to_raw_bytes());
+            // Both points are valid. The PLONK selector invariant is checked
+            // during conversion, even with dependency semantic checks enabled.
+            assert!(rkyv::check_archived_root::<VerifierKey>(&bytes).is_ok());
             assert!(!checks::<VerifierKey>(&bytes));
         }
     }
@@ -427,11 +607,48 @@ mod tests {
     }
 
     #[test]
+    fn archived_prover_keys_check_shape_before_decoding_vectors() {
+        let mut key = compiled().0.prover_key;
+        let assert_bad_shape = |key: &ProverKey| {
+            let bytes = archive(key);
+            // Byte checking succeeds because the vectors are structurally
+            // sound.
+            let archived =
+                rkyv::check_archived_root::<ProverKey>(&bytes).unwrap();
+            assert!(check_prover_key_shape(archived).is_err());
+            assert!(!checks::<ProverKey>(&bytes));
+        };
+
+        let n = key.n;
+        for invalid_n in [0, 1 << 29] {
+            // 8n is zero or exceeds the supported evaluation domain size.
+            key.n = invalid_n;
+            assert_bad_shape(&key);
+        }
+        key.n = n;
+
+        // A late vector has the correct domain but the wrong length.
+        let last = key.v_h_coset_8n.evals.pop().unwrap();
+        assert_bad_shape(&key);
+        key.v_h_coset_8n.evals.push(last);
+
+        // A shared selector copy has the right length but the wrong domain.
+        let evals = &mut key.fixed_base.q_c.1;
+        let mut domain = evals.domain();
+        domain.group_gen = BlsScalar::zero();
+        *evals = Evaluations::from_vec_and_domain(
+            core::mem::take(&mut evals.evals),
+            domain,
+        );
+        assert_bad_shape(&key);
+    }
+
+    #[test]
     fn archived_prover_keys_match_their_decoder() {
         let (prover, _) = compiled();
         let key = prover.prover_key;
         let bytes = archive(&key);
-        assert_eq!(rkyv::from_bytes::<ProverKey>(&bytes).unwrap(), key);
+        assert_eq!(from_bytes::<ProverKey>(&bytes).unwrap(), key);
 
         let mutated = |at: fn(&Archived<ProverKey>) -> *const u8,
                        mutate: &dyn Fn(&mut [u8])| {
@@ -456,11 +673,29 @@ mod tests {
         assert!(!mutated(|k| core::ptr::addr_of!(k.n).cast(), &|bytes| {
             bytes[..4].copy_from_slice(&(n as u32 / 2).to_le_bytes())
         }));
-        // An unreduced coefficient.
-        assert!(!mutated(
-            |k| k.arithmetic.q_m.0.coeffs().as_ptr().cast(),
-            &|bytes| add_modulus(&mut bytes[..32], &R),
-        ));
+        // Check the standalone leaf decoders too, since dependency byte
+        // checks reject noncanonical scalars before reaching them.
+        let mut unreduced = bytes.clone();
+        let at = offset::<ProverKey>(&unreduced, |key| {
+            key.arithmetic.q_m.0.coeffs().as_ptr().cast()
+        });
+        add_modulus(&mut unreduced[at..at + 32], &R);
+        assert!(!checks::<ProverKey>(&unreduced));
+        inspect_test_archive::<ProverKey, _>(&unreduced, |key| {
+            let result: Result<Polynomial, _> =
+                key.arithmetic.q_m.0.deserialize(&mut Deserializer);
+            assert!(result.is_err());
+        });
+
+        let mut unreduced = bytes.clone();
+        let at = offset::<ProverKey>(&unreduced, |key| {
+            key.arithmetic.q_m.1.evals.as_ptr().cast()
+        });
+        add_modulus(&mut unreduced[at..at + 32], &R);
+        assert!(!checks::<ProverKey>(&unreduced));
+        inspect_test_archive::<ProverKey, _>(&unreduced, |key| {
+            assert!(key.arithmetic.q_m.1.deserialize_checked().is_err());
+        });
         type At = fn(&Archived<ProverKey>) -> *const u8;
         // The shared selector copies, each after the evaluations of its
         // arithmetic copy.
