@@ -29,6 +29,9 @@ use crate::util;
 /// String (SRS). It is available to both the prover and verifier and allows the
 /// verifier to efficiently verify and make claims about polynomials up to and
 /// including a configured degree.
+///
+/// With `rkyv-impl`, load these parameters with `rkyv::from_bytes`. The RKYV
+/// byte checks validate the commitment and opening keys before deserialization.
 #[derive(Debug, Clone)]
 #[cfg_attr(
     feature = "rkyv-impl",
